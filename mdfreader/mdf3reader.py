@@ -28,7 +28,8 @@ from warnings import warn
 import os
 from warnings import simplefilter
 from .mdf import MdfSkeleton, _open_mdf, \
-    dataField, conversionField, idField, CompressedData
+    dataField, conversionField, idField, CompressedData, \
+    _compile_formula, _evaluate_formula
 from .mdfinfo3 import Info3
 from .channel import Channel3
 if os.name == 'posix':
@@ -191,43 +192,12 @@ def _formula_conversion(data, conversion):  # 10 Text Formula
     Returns
     -----------
     converted data to physical value
-
-    Notes
-    --------
-    Requires sympy module
     """
     try:
-        from sympy import lambdify, symbols
-        from sympy.parsing.sympy_parser import parse_expr
-        X = symbols('X')  # variable is X
-        formula = conversion['textFormula']
-        # remove trailing text after 0
-        if '\x00' in formula:
-            formula = formula[:formula.find('\x00')]
-        # adapt ASAM-MCD2 syntax to sympy
-        formula = formula.replace('pow(', 'power(').replace('POW(', 'power(')
-        try:
-            expr = parse_expr(formula)
-            for sym_name in ('x', 'x1', 'X1'):
-                s = symbols(sym_name)
-                if s in expr.free_symbols:
-                    expr = expr.subs(s, X)
-        except Exception:
-            expr = formula
-
-        custom_modules = {
-            'SIN': np.sin, 'COS': np.cos, 'TAN': np.tan,
-            'ASIN': np.arcsin, 'ACOS': np.arccos, 'ATAN': np.arctan,
-            'SINH': np.sinh, 'COSH': np.cosh, 'TANH': np.tanh,
-            'EXP': np.exp, 'LOG': np.log, 'LN': np.log,
-            'SQRT': np.sqrt, 'ABS': np.abs,
-        }
-        # formula to function for evaluation
-        expr_fn = lambdify(X, expr, modules=[custom_modules, 'numpy'], dummify=False)
-        return expr_fn(data)
-    except Exception:
-        warn('Failed to convert formulae ' + conversion['textFormula'] +
-             ' Sympy is correctly installed ?\n')
+        return _evaluate_formula(data, conversion['textFormula'])
+    except Exception as exc:
+        warn(f"Failed to convert formula {conversion['textFormula']!r}: {exc}")
+        return data
 
 
 def _text_table_conversion(data, conversion):  # 11 Text table
@@ -272,12 +242,10 @@ def _text_range_table_conversion(data, conversion):  # 12 Text range table
             if text[pair] is None:
                 continue
             if 'LINEAR_CONV' in text[pair]:  # linear conversion from CANape
-                from sympy import lambdify, symbols
-                X = symbols('X')  # variable is X
                 left = text[pair].find('"')
                 right = text[pair].rfind('"')
-                text[pair] = text[pair][left + 1: right].replace('{', '').replace('}', '')
-                text[pair] = lambdify(X, text[pair], modules='numpy', dummify=False)
+                expr_str = text[pair][left + 1: right].replace('{', '').replace('}', '')
+                text[pair] = _compile_formula(expr_str)
         temp = []
         for l_index in range(len(data)):
             value = text[0]  # default value

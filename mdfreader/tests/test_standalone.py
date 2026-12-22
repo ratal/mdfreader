@@ -376,6 +376,64 @@ def test_convert_tables_option_skips_value_to_text():
             )
 
 
+def test_formula_conversion_blocks_code_injection_cwe95(tmp_path):
+    """Verify untrusted formulas cannot execute arbitrary Python (CWE-95/CWE-94)."""
+    from mdfreader.mdf import _compile_formula
+    from mdfreader.mdf3reader import _text_range_table_conversion
+
+    vec = np.array([1.0, 2.0, 3.0])
+
+    # Valid ASAM MCD-2 MC expressions still work without sympy
+    np.testing.assert_allclose(formula_conv4(vec, "pow(X, 2) + 1"), [2.0, 5.0, 10.0])
+    np.testing.assert_allclose(formula_conv4(vec, "POW(X1, 2)"), [1.0, 4.0, 9.0])
+    np.testing.assert_allclose(formula_conv3(vec, {"textFormula": "LN(X) + ABS(-1)"}), np.log(vec) + 1.0)
+    np.testing.assert_allclose(formula_conv4(vec, "X * 2 if X > 1 else 0"), [0.0, 4.0, 6.0])
+
+    # Exact PoC from issue #226 must NOT execute
+    marker = tmp_path / "pwned.txt"
+    poc = f"X*2+0*len(str(__import__('pathlib').Path({str(marker)!r}).write_text('pwned')))"
+    with pytest.raises(ValueError):
+        _compile_formula(poc)
+    with pytest.warns(UserWarning):
+        out4 = formula_conv4(vec, poc)
+    np.testing.assert_array_equal(out4, vec)
+    with pytest.warns(UserWarning):
+        out3 = formula_conv3(vec, {"textFormula": poc})
+    np.testing.assert_array_equal(out3, vec)
+    assert not marker.exists()
+
+    # CANape LINEAR_CONV text range table sink also rejects payloads
+    malicious_range = {
+        0: {"lowerRange": 0.0, "upperRange": 0.0, "Textrange": "default"},
+        1: {"lowerRange": 0.0, "upperRange": 10.0, "Textrange": f'LINEAR_CONV "{poc}"'},
+    }
+    with pytest.warns(UserWarning):
+        _text_range_table_conversion(vec, malicious_range)
+    assert not marker.exists()
+
+    # Other common injection / gadget payloads must all be rejected
+    for bad in [
+        "__import__('os').system('id')",
+        "().__class__.__bases__[0].__subclasses__()",
+        "eval('1+1')",
+        "exec('x=1')",
+        "open('/etc/passwd')",
+        "f'{X}'",
+        "(lambda y: y)(X)",
+        "[i for i in range(5)]",
+        "sin(x=X)",
+        "X" + " + 1" * 300,
+    ]:
+        with pytest.raises(ValueError):
+            _compile_formula(bad)
+
+    # Huge integer exponent must not cause big-int memory/CPU DoS
+    fn_huge = _compile_formula("9**9**9**9")
+    res_huge = fn_huge(vec)
+    assert np.isinf(res_huge)
+
+
+
 
 
 
