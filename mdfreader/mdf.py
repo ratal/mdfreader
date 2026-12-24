@@ -17,7 +17,9 @@ mdf
 """
 from __future__ import annotations
 
+import ast
 import atexit
+import operator
 import shutil
 import tempfile
 from collections import OrderedDict, defaultdict
@@ -28,9 +30,10 @@ from itertools import chain
 from random import choice
 from string import ascii_letters
 from time import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from warnings import warn
 from zipfile import ZipFile, is_zipfile
+import numpy as np
 from numpy import array_repr, set_printoptions, recarray, frombuffer
 try:
     from pandas import set_option
@@ -136,6 +139,12 @@ class MdfSkeleton(dict):
         compression : bool optional
             flag to compress data in memory.
 
+        convert_tables : bool, optional
+            flag to apply table-based conversions (such as value-to-text,
+            value-range-to-text, text-to-value, text-to-text, and bitfield
+            text tables), True by default. Set to False to keep raw numeric
+            values instead of converting them to text.
+
         metadata: int, optional, default = 2
             Reading metadata has impact on performance, especially for mdf 4.x using xml.
             2: minimal metadata reading (mostly channel blocks)
@@ -166,7 +175,7 @@ class MdfSkeleton(dict):
         self.fileMetadata['time'] = time()
         self.MDFVersionNumber = 300
         self.filterChannelNames = filter_channel_names
-        # by default, do not convert table conversion types, taking lot of time and memory
+        # controls whether table/text conversion types (e.g. value-to-text) are applied
         self.convertTables = convert_tables
         self._pandasframe = False
         self.info = None
@@ -181,6 +190,7 @@ class MdfSkeleton(dict):
                       filter_channel_names=filter_channel_names,
                       no_data_loading=no_data_loading,
                       compression=compression,
+                      convert_tables=convert_tables,
                       metadata=metadata,
                       finalization_writing_to_file=finalization_writing_to_file,
                       force_file_integrity_check=force_file_integrity_check)
@@ -905,3 +915,243 @@ class CompressedData:
         """ prints compressed_data object content
         """
         return self.decompression()
+
+
+# ── Secure AST-based algebraic formula evaluator (CWE-95 / CWE-94 safe) ────
+_MAX_FORMULA_LENGTH = 4096
+_MAX_FORMULA_NODES = 256
+_MAX_FORMULA_DEPTH = 32
+
+_FORMULA_VARIABLES = frozenset(('X', 'x', 'x1', 'X1'))
+_FORMULA_CONSTANTS = {
+    'pi': np.pi,
+    'PI': np.pi,
+    'e': np.e,
+    'E': np.e,
+}
+
+
+def _safe_pow(a: Any, b: Any) -> Any:
+    """Compute a**b in float64 to avoid Python big-int memory/CPU DoS."""
+    res = np.power(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64))
+    if np.ndim(a) == 0 and np.ndim(b) == 0:
+        return float(res)
+    return res
+
+
+_FORMULA_UNARY_FUNCS: dict[str, Callable[[Any], Any]] = {
+    'sin': np.sin,
+    'cos': np.cos,
+    'tan': np.tan,
+    'asin': np.arcsin,
+    'arcsin': np.arcsin,
+    'acos': np.arccos,
+    'arccos': np.arccos,
+    'atan': np.arctan,
+    'arctan': np.arctan,
+    'sinh': np.sinh,
+    'cosh': np.cosh,
+    'tanh': np.tanh,
+    'asinh': np.arcsinh,
+    'arcsinh': np.arcsinh,
+    'acosh': np.arccosh,
+    'arccosh': np.arccosh,
+    'atanh': np.arctanh,
+    'arctanh': np.arctanh,
+    'exp': np.exp,
+    'log': np.log,
+    'ln': np.log,
+    'log10': np.log10,
+    'log2': np.log2,
+    'sqrt': np.sqrt,
+    'abs': np.abs,
+    'fabs': np.fabs,
+    'floor': np.floor,
+    'ceil': np.ceil,
+    'round': np.round,
+    'sign': np.sign,
+}
+
+_FORMULA_BINARY_FUNCS: dict[str, Callable[[Any, Any], Any]] = {
+    'pow': _safe_pow,
+    'power': _safe_pow,
+    'atan2': np.arctan2,
+    'arctan2': np.arctan2,
+    'min': np.minimum,
+    'minimum': np.minimum,
+    'max': np.maximum,
+    'maximum': np.maximum,
+    'mod': np.mod,
+    'fmod': np.fmod,
+}
+
+_FORMULA_BINOPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: _safe_pow,
+    ast.BitAnd: np.bitwise_and,
+    ast.BitOr: np.bitwise_or,
+    ast.BitXor: np.bitwise_xor,
+    ast.LShift: np.left_shift,
+    ast.RShift: np.right_shift,
+}
+
+_FORMULA_UNARYOPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: np.bitwise_not,
+    ast.Not: np.logical_not,
+}
+
+_FORMULA_CMPOPS: dict[type[ast.cmpop], Callable[[Any, Any], Any]] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+
+def _compile_formula(formula: str) -> Callable[[Any], Any]:
+    """Safely parse and compile an ASAM MCD-2 MC algebraic formula into a callable.
+
+    Uses ``ast.parse(..., mode='eval')`` with a strict allowlist of numeric
+    constants, the channel variable (``X``/``x``/``X1``/``x1``), arithmetic and
+    comparison operators, and NumPy math functions. Never invokes ``eval``,
+    ``exec``, or ``sympy``.
+    """
+    if not isinstance(formula, str):
+        raise ValueError("Formula must be a string")
+    if '\x00' in formula:
+        formula = formula[:formula.find('\x00')]
+    formula = formula.strip()
+    if not formula:
+        raise ValueError("Formula is empty")
+    if len(formula) > _MAX_FORMULA_LENGTH:
+        raise ValueError(f"Formula exceeds maximum length of {_MAX_FORMULA_LENGTH} characters")
+
+    try:
+        tree = ast.parse(formula, mode='eval')
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid formula syntax: {exc}") from exc
+
+    node_count = 0
+
+    def _compile_node(node: ast.AST, depth: int) -> Callable[[Any], Any]:
+        nonlocal node_count
+        node_count += 1
+        if node_count > _MAX_FORMULA_NODES:
+            raise ValueError(f"Formula exceeds maximum AST node count ({_MAX_FORMULA_NODES})")
+        if depth > _MAX_FORMULA_DEPTH:
+            raise ValueError(f"Formula exceeds maximum nesting depth ({_MAX_FORMULA_DEPTH})")
+
+        if isinstance(node, ast.Expression):
+            return _compile_node(node.body, depth + 1)
+
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if isinstance(val, (int, float)):
+                return lambda _x, v=val: v
+            raise ValueError(f"Disallowed constant type in formula: {type(val).__name__}")
+
+        if isinstance(node, ast.Name):
+            if node.id in _FORMULA_VARIABLES:
+                return lambda x: x
+            if node.id in _FORMULA_CONSTANTS:
+                cval = _FORMULA_CONSTANTS[node.id]
+                return lambda _x, v=cval: v
+            raise ValueError(f"Disallowed identifier in formula: {node.id!r}")
+
+        if isinstance(node, ast.UnaryOp):
+            op_fn = _FORMULA_UNARYOPS.get(type(node.op))
+            if op_fn is None:
+                raise ValueError(f"Disallowed unary operator: {type(node.op).__name__}")
+            operand_fn = _compile_node(node.operand, depth + 1)
+            return lambda x, f=op_fn, o=operand_fn: f(o(x))
+
+        if isinstance(node, ast.BinOp):
+            op_fn = _FORMULA_BINOPS.get(type(node.op))
+            if op_fn is None:
+                raise ValueError(f"Disallowed binary operator: {type(node.op).__name__}")
+            left_fn = _compile_node(node.left, depth + 1)
+            right_fn = _compile_node(node.right, depth + 1)
+            return lambda x, f=op_fn, l=left_fn, r=right_fn: f(l(x), r(x))
+
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                comb = np.logical_and
+            elif isinstance(node.op, ast.Or):
+                comb = np.logical_or
+            else:
+                raise ValueError(f"Disallowed boolean operator: {type(node.op).__name__}")
+            val_fns = [_compile_node(v, depth + 1) for v in node.values]
+
+            def _eval_boolop(x, fns=val_fns, op=comb):
+                acc = fns[0](x)
+                for fn in fns[1:]:
+                    acc = op(acc, fn(x))
+                return acc
+
+            return _eval_boolop
+
+        if isinstance(node, ast.Compare):
+            left_fn = _compile_node(node.left, depth + 1)
+            ops = []
+            for op in node.ops:
+                cmp_fn = _FORMULA_CMPOPS.get(type(op))
+                if cmp_fn is None:
+                    raise ValueError(f"Disallowed comparison operator: {type(op).__name__}")
+                ops.append(cmp_fn)
+            comp_fns = [_compile_node(c, depth + 1) for c in node.comparators]
+
+            def _eval_cmp(x, lfn=left_fn, cmp_ops=ops, cfns=comp_fns):
+                lhs = lfn(x)
+                acc = None
+                for op, rfn in zip(cmp_ops, cfns):
+                    rhs = rfn(x)
+                    res = op(lhs, rhs)
+                    acc = res if acc is None else np.logical_and(acc, res)
+                    lhs = rhs
+                return acc
+
+            return _eval_cmp
+
+        if isinstance(node, ast.IfExp):
+            test_fn = _compile_node(node.test, depth + 1)
+            body_fn = _compile_node(node.body, depth + 1)
+            orelse_fn = _compile_node(node.orelse, depth + 1)
+            return lambda x, t=test_fn, b=body_fn, o=orelse_fn: np.where(t(x), b(x), o(x))
+
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise ValueError("Only direct calls to allowlisted math functions are permitted")
+            if node.keywords:
+                raise ValueError("Keyword arguments are not permitted in formulas")
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                raise ValueError("Starred arguments are not permitted in formulas")
+            fname = node.func.id.lower()
+            arg_fns = [_compile_node(arg, depth + 1) for arg in node.args]
+            if fname in _FORMULA_UNARY_FUNCS and len(arg_fns) == 1:
+                fn = _FORMULA_UNARY_FUNCS[fname]
+                return lambda x, f=fn, a=arg_fns[0]: f(a(x))
+            if fname in _FORMULA_BINARY_FUNCS and len(arg_fns) == 2:
+                fn = _FORMULA_BINARY_FUNCS[fname]
+                return lambda x, f=fn, a=arg_fns[0], b=arg_fns[1]: f(a(x), b(x))
+            raise ValueError(
+                f"Disallowed function call or invalid arity in formula: {node.func.id!r} "
+                f"({len(arg_fns)} args)"
+            )
+
+        raise ValueError(f"Disallowed AST node in formula: {type(node).__name__}")
+
+    return _compile_node(tree, 0)
+
+
+def _evaluate_formula(data: Any, formula: str) -> Any:
+    """Evaluate an algebraic MDF conversion formula safely against ``data``."""
+    return _compile_formula(formula)(data)

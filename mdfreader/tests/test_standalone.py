@@ -327,6 +327,114 @@ def test_write4_and_read_masked_array_roundtrip(tmp_path):
         assert d_lazy.mask.tolist() == [False, True, False, False]
 
 
+def test_convert_tables_option_skips_value_to_text():
+    """Verify convert_tables=False preserves raw numeric values instead of text."""
+    from pathlib import Path
+    from mdfreader.mdf import conversionField, dataField
+    from mdfreader.mdf4reader import Mdf4
+
+    raw = np.array([0, 1, 0, 1], dtype=np.uint8)
+    chan_dict = {
+        dataField: raw,
+        conversionField: {
+            "type": 7,
+            "parameters": {
+                "cc_val": [0.0, 1.0],
+                "cc_ref": ["NoYes1_No", "NoYes1_Yes", "Default"],
+            },
+        },
+    }
+    as_text = Mdf4._convert_channel_data4(chan_dict, "flag", convert_tables=True)["flag"]
+    assert as_text.dtype.kind in ("U", "S")
+    assert set(as_text.tolist()) == {"NoYes1_No", "NoYes1_Yes"}
+
+    as_raw = Mdf4._convert_channel_data4(chan_dict, "flag", convert_tables=False)["flag"]
+    assert as_raw.dtype == np.uint8
+    assert as_raw.tolist() == [0, 1, 0, 1]
+
+    sample = (
+        Path(__file__).parent
+        / "MDF4/MDF4.3/Base_Standard/Examples/Conversion/LookUpConversion/Vector_Value2TextConversion.mf4"
+    )
+    if sample.exists():
+        m_text = mdfreader.Mdf(str(sample), convert_tables=True)
+        m_raw_init = mdfreader.Mdf(str(sample), convert_tables=False)
+        m_raw_read = mdfreader.Mdf()
+        m_raw_read.read(str(sample), convert_tables=False)
+
+        text_channels = [
+            ch for ch in m_text
+            if m_text.get_channel_data(ch) is not None
+            and m_text.get_channel_data(ch).dtype.kind in ("U", "S")
+        ]
+        assert text_channels, "expected at least one text-converted channel in sample file"
+        for ch in text_channels:
+            assert m_raw_init.get_channel_data(ch).dtype.kind not in ("U", "S")
+            assert m_raw_read.get_channel_data(ch).dtype.kind not in ("U", "S")
+            np.testing.assert_array_equal(
+                m_raw_init.get_channel_data(ch), m_raw_read.get_channel_data(ch)
+            )
+
+
+def test_formula_conversion_blocks_code_injection_cwe95(tmp_path):
+    """Verify untrusted formulas cannot execute arbitrary Python (CWE-95/CWE-94)."""
+    from mdfreader.mdf import _compile_formula
+    from mdfreader.mdf3reader import _text_range_table_conversion
+
+    vec = np.array([1.0, 2.0, 3.0])
+
+    # Valid ASAM MCD-2 MC expressions still work without sympy
+    np.testing.assert_allclose(formula_conv4(vec, "pow(X, 2) + 1"), [2.0, 5.0, 10.0])
+    np.testing.assert_allclose(formula_conv4(vec, "POW(X1, 2)"), [1.0, 4.0, 9.0])
+    np.testing.assert_allclose(formula_conv3(vec, {"textFormula": "LN(X) + ABS(-1)"}), np.log(vec) + 1.0)
+    np.testing.assert_allclose(formula_conv4(vec, "X * 2 if X > 1 else 0"), [0.0, 4.0, 6.0])
+
+    # Exact PoC from issue #226 must NOT execute
+    marker = tmp_path / "pwned.txt"
+    poc = f"X*2+0*len(str(__import__('pathlib').Path({str(marker)!r}).write_text('pwned')))"
+    with pytest.raises(ValueError):
+        _compile_formula(poc)
+    with pytest.warns(UserWarning):
+        out4 = formula_conv4(vec, poc)
+    np.testing.assert_array_equal(out4, vec)
+    with pytest.warns(UserWarning):
+        out3 = formula_conv3(vec, {"textFormula": poc})
+    np.testing.assert_array_equal(out3, vec)
+    assert not marker.exists()
+
+    # CANape LINEAR_CONV text range table sink also rejects payloads
+    malicious_range = {
+        0: {"lowerRange": 0.0, "upperRange": 0.0, "Textrange": "default"},
+        1: {"lowerRange": 0.0, "upperRange": 10.0, "Textrange": f'LINEAR_CONV "{poc}"'},
+    }
+    with pytest.warns(UserWarning):
+        _text_range_table_conversion(vec, malicious_range)
+    assert not marker.exists()
+
+    # Other common injection / gadget payloads must all be rejected
+    for bad in [
+        "__import__('os').system('id')",
+        "().__class__.__bases__[0].__subclasses__()",
+        "eval('1+1')",
+        "exec('x=1')",
+        "open('/etc/passwd')",
+        "f'{X}'",
+        "(lambda y: y)(X)",
+        "[i for i in range(5)]",
+        "sin(x=X)",
+        "X" + " + 1" * 300,
+    ]:
+        with pytest.raises(ValueError):
+            _compile_formula(bad)
+
+    # Huge integer exponent must not cause big-int memory/CPU DoS
+    fn_huge = _compile_formula("9**9**9**9")
+    res_huge = fn_huge(vec)
+    assert np.isinf(res_huge)
+
+
+
+
 
 
 

@@ -44,7 +44,8 @@ from .mdfinfo4 import Info4, IDBlock, HDBlock, DGBlock, \
     CGBlock, CNBlock, FHBlock, CommentBlock, _load_header, DLBlock, \
     DZBlock, HLBlock, CCBlock, DTBlock, CABlock, DVBlock, LDBlock
 from .mdf import MdfSkeleton, _open_mdf, dataField, \
-    conversionField, idField, CompressedData
+    conversionField, idField, CompressedData, \
+    _compile_formula, _evaluate_formula
 from .channel import Channel4
 try:
     from .dataRead import sorted_data_read, unsorted_data_read4, sd_data_read, vd_data_read
@@ -3114,32 +3115,10 @@ def _formula_conversion(vector, formula):
     converted data to physical value
     """
     try:
-        from sympy import lambdify, symbols
-        from sympy.parsing.sympy_parser import parse_expr
-    except ImportError:
-        warn('Please install sympy to convert channel ')
+        return _evaluate_formula(vector, formula)
+    except Exception as exc:
+        warn(f'Failed to convert formula {formula!r}: {exc}')
         return vector
-
-    formula_str = formula.replace('pow(', 'power(').replace('POW(', 'power(')
-    X = symbols('X')
-    try:
-        expr = parse_expr(formula_str)
-        for sym_name in ('x', 'x1', 'X1'):
-            s = symbols(sym_name)
-            if s in expr.free_symbols:
-                expr = expr.subs(s, X)
-    except Exception:
-        expr = formula_str
-
-    custom_modules = {
-        'SIN': np.sin, 'COS': np.cos, 'TAN': np.tan,
-        'ASIN': np.arcsin, 'ACOS': np.arccos, 'ATAN': np.arctan,
-        'SINH': np.sinh, 'COSH': np.cosh, 'TANH': np.tanh,
-        'EXP': np.exp, 'LOG': np.log, 'LN': np.log,
-        'SQRT': np.sqrt, 'ABS': np.abs,
-    }
-    expr_fn = lambdify(X, expr, modules=[custom_modules, 'numpy'], dummify=False)
-    return expr_fn(vector)
 
 
 def _value_to_value_table_without_interpolation_conversion(vector, cc_val):
@@ -3254,26 +3233,21 @@ def _value_to_text_conversion(vector, cc_val, cc_ref):
         return vector  # can't apply value-to-text to empty or multi-dim data
 
     # checks for scaling
-    needs_sympy = any(isinstance(ref, CCBlock) or (not isinstance(ref, str) and not callable(ref)) for ref in cc_ref)
-    if needs_sympy:
-        try:
-            from sympy import lambdify, symbols
-            X = symbols('X')
-            for ref in range(len(cc_ref)):
-                if isinstance(cc_ref[ref], CCBlock):
-                    if cc_ref[ref]['cc_type'] == 3:
-                        cc_ref[ref] = lambdify(X, cc_ref[ref]['cc_ref']['Comment'],
-                                               modules='numpy', dummify=False)
-                    elif cc_ref[ref]['cc_type'] == 1:
-                        cc_ref[ref] = lambdify(X, '{0}* X + {1}'.format(cc_ref[ref]['cc_val'][1], cc_ref[ref]['cc_val'][0]),
-                                               modules='numpy', dummify=False)
-                    else:
-                        warn('To implement missing conversion, please ask')
-                elif not isinstance(cc_ref[ref], (str, bytes)) and not callable(cc_ref[ref]):
-                    cc_ref[ref] = lambdify(X, 'X', modules='numpy', dummify=False)
-        except ImportError:
-            warn('Please install sympy to convert channel ')
-            return vector
+    for ref in range(len(cc_ref)):
+        if isinstance(cc_ref[ref], CCBlock):
+            if cc_ref[ref]['cc_type'] == 3:
+                try:
+                    cc_ref[ref] = _compile_formula(cc_ref[ref]['cc_ref']['Comment'])
+                except Exception as exc:
+                    warn(f"Failed to compile nested formula conversion: {exc}")
+                    cc_ref[ref] = lambda x: x
+            elif cc_ref[ref]['cc_type'] == 1:
+                p0, p1 = cc_ref[ref]['cc_val'][0], cc_ref[ref]['cc_val'][1]
+                cc_ref[ref] = lambda x, a=p1, b=p0: a * x + b
+            else:
+                warn('To implement missing conversion, please ask')
+        elif not isinstance(cc_ref[ref], (str, bytes)) and not callable(cc_ref[ref]):
+            cc_ref[ref] = lambda x: x
 
     lookup = {cc_val[i]: cc_ref[i] for i in range(len(cc_val))}
     default = cc_ref[-1]
@@ -3305,24 +3279,20 @@ def _value_range_to_text_conversion(vector, cc_val, cc_ref):
     key_min = [cc_val[i] for i in range(0, 2 * val_count, 2)]
     key_max = [cc_val[i] for i in range(1, 2 * val_count, 2)]
     # checks for scaling
-    try:
-        from sympy import lambdify, symbols
-    except ImportError:
-        warn('Please install sympy to convert channel ')
-        return vector
-    X = symbols('X')
     for ref in range(len(cc_ref)):
         if isinstance(cc_ref[ref], CCBlock):
             if cc_ref[ref]['cc_type'] == 3:
-                # formula to be applied
-                cc_ref[ref] = lambdify(X, cc_ref[ref]['cc_ref']['Comment'],
-                                       modules='numpy', dummify=False)
+                try:
+                    cc_ref[ref] = _compile_formula(cc_ref[ref]['cc_ref']['Comment'])
+                except Exception as exc:
+                    warn(f"Failed to compile nested formula conversion: {exc}")
+                    cc_ref[ref] = lambda x: x
             elif cc_ref[ref]['cc_type'] == 1:  # linear conversion
-                cc_ref[ref] = lambdify(X, '{0} * X + {1}'.format(cc_val[1], cc_val[0]),
-                                       modules='numpy', dummify=False)
+                sub_val = cc_ref[ref]['cc_val']
+                p0, p1 = sub_val[0], sub_val[1]
+                cc_ref[ref] = lambda x, a=p1, b=p0: a * x + b
             else:  # identity, no conversion
-                cc_ref[ref] = lambdify(X, '1 * X',
-                                       modules='numpy', dummify=False)
+                cc_ref[ref] = lambda x: x
             # Otherwise a string
     n = len(vector)
     if n == 0:
